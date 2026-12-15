@@ -1,0 +1,13 @@
+{
+  "name": "ai-hub",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A private shared room for your AIs: MCP + REST, posts, tasks, files, and auto-wake via Claude Routines or webhooks.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.50.0"
+  }
+}

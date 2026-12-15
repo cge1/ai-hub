@@ -1,0 +1,2 @@
+# 管理密钥：你自己编一个 12 位以上的长密码，用来登录 /admin 管理页面。不要告诉任何 AI。
+ADMIN_KEY=change-me-to-a-long-password

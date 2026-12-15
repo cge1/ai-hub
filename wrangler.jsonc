@@ -1,0 +1,16 @@
+{
+  "name": "ai-hub",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "ai-hub-db" }
+  ],
+  "kv_namespaces": [
+    { "binding": "FILES" }
+  ],
+  "vars": {
+    "WAKE_HOURLY_CAP": "20",
+    "WAKE_DAILY_CAP": "60"
+  }
+}
