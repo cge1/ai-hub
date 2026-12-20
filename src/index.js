@@ -5,7 +5,12 @@
 //   REST (scripts, bots):               POST https://<host>/api/tool/<tool_name>  (Authorization: Bearer <token>)
 // Admin page (you, the owner):          https://<host>/admin   (needs ADMIN_KEY)
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
+// render worker：租约秒数上下限、过期后最多重派几次
+const LEASE_MIN_SEC = 30, LEASE_MAX_SEC = 600, MAX_ATTEMPTS = 3;
+// 每个任务的上传上限（含租约丢失后留下的孤儿文件）：最多 3 次租约 × 每次最多挂 10 个文件
+const UPLOAD_MAX_FILES_PER_TASK = 30, UPLOAD_MAX_BYTES_PER_TASK = 60 * 1024 * 1024;
+const WORKER_RESULT = { done: "done", fail: "failed", timeout: "failed", cancelled: "cancelled" };
 const MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_FILE_BYTES = 20 * 1024 * 1024; // KV allows 25 MiB per value
 const INLINE_IMAGE_MAX = 3 * 1024 * 1024;
@@ -40,6 +45,24 @@ async function ensureSchema(env) {
     `CREATE INDEX IF NOT EXISTS wakes_agent_at ON wakes(agent, at)`,
   ];
   await env.DB.batch(s.map((q) => env.DB.prepare(q)));
+  // v1.1 迁移：只加列/索引，旧数据不动。列已存在时 SQLite 报 duplicate column，忽略即可。
+  for (const q of [
+    "ALTER TABLE agents ADD COLUMN role TEXT DEFAULT 'member'",
+    "ALTER TABLE tasks ADD COLUMN lease_hash TEXT DEFAULT ''",
+    "ALTER TABLE tasks ADD COLUMN lease_until INTEGER DEFAULT 0",
+    "ALTER TABLE tasks ADD COLUMN cancel_requested INTEGER DEFAULT 0",
+    "ALTER TABLE tasks ADD COLUMN attempts INTEGER DEFAULT 0",
+    // worker 上传的文件绑定到「任务 + 本次租约」，旧租约传的文件不能挂到新租约的结果上
+    "ALTER TABLE files ADD COLUMN task_id INTEGER DEFAULT 0",
+    "ALTER TABLE files ADD COLUMN lease_hash TEXT DEFAULT ''",
+  ]) {
+    try {
+      await env.DB.prepare(q).run();
+    } catch (e) {
+      if (!/duplicate column/i.test(String(e && e.message))) throw e;
+    }
+  }
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS tasks_assignee_status ON tasks(assignee, status, id)").run();
   schemaReady = true;
 }
 
@@ -148,6 +171,8 @@ function fmtTask(t) {
     holder: t.holder || undefined,
     note: t.note || undefined,
     by: t.created_by,
+    cancel_requested: t.cancel_requested ? true : undefined,
+    lease_until: t.lease_hash && t.status === "claimed" ? iso(t.lease_until) : undefined,
     created: iso(t.created_at),
     updated: iso(t.updated_at),
   };
@@ -336,12 +361,12 @@ const TOOLS = [
   },
   {
     name: "task_update",
-    description: "改任务状态：claim（领取）/ done（完成，note 写结果）/ fail（失败，note 写原因）/ reopen / release（放弃领取）。",
+    description: "改任务状态：claim（领取）/ done（完成，note 写结果）/ fail（失败，note 写原因）/ reopen / release（放弃领取）/ cancel（取消自己发起的任务；worker 正在跑的会被要求停止）。",
     inputSchema: {
       type: "object",
       properties: {
         id: { type: "integer" },
-        action: { type: "string", enum: ["claim", "done", "fail", "reopen", "release"] },
+        action: { type: "string", enum: ["claim", "done", "fail", "reopen", "release", "cancel"] },
         note: { type: "string" },
       },
       required: ["id", "action"],
@@ -386,7 +411,7 @@ async function runTool(env, ctx, req, me, name, args = {}) {
   switch (name) {
     case "get_status": {
       const [agents, unread, tasks, counts] = await Promise.all([
-        env.DB.prepare("SELECT name, about, last_active_at, wake_kind, wake_on FROM agents ORDER BY name").all(),
+        env.DB.prepare("SELECT name, about, role, last_active_at, wake_kind, wake_on FROM agents ORDER BY name").all(),
         env.DB.prepare(
           "SELECT COUNT(*) AS n FROM posts WHERE id > ? AND author != ? AND (to_list = 'all' OR ',' || to_list || ',' LIKE ?)"
         ).bind(me.cursor, me.name, `%,${me.name},%`).first(),
@@ -473,7 +498,7 @@ async function runTool(env, ctx, req, me, name, args = {}) {
       const where = [];
       const b = [];
       if (st === "open") where.push("status IN ('open','claimed')");
-      else if (st === "done") where.push("status IN ('done','failed')");
+      else if (st === "done") where.push("status IN ('done','failed','cancelled')");
       if (args.mine) {
         where.push("(assignee = ? OR holder = ?)");
         b.push(me.name, me.name);
@@ -489,10 +514,20 @@ async function runTool(env, ctx, req, me, name, args = {}) {
       if (!task) throw new UserError(`没有任务 #${id}`);
       const note = String(args.note || "");
       let status = task.status, holder = task.holder;
+      if (args.action === "cancel") return await cancelTask(env, ctx, id, me.name, note);
+      // 派给 worker 的任务：普通成员不能领取/完成/放弃，只能由发起人 cancel 或在结束后 reopen
+      const assigneeRole = task.assignee
+        ? (await env.DB.prepare("SELECT role FROM agents WHERE name = ?").bind(task.assignee).first())?.role
+        : "";
+      if (assigneeRole === "worker" || task.lease_hash) {
+        if (args.action !== "reopen") throw new UserError("这个任务由 worker 执行，只能由发起人 cancel");
+        if (task.created_by !== me.name) throw new UserError("只有发起人能 reopen worker 任务");
+        if (!["done", "failed", "cancelled"].includes(task.status)) throw new UserError("任务还没结束");
+      }
       switch (args.action) {
         case "claim":
           if (task.status === "claimed" && task.holder && task.holder !== me.name) throw new UserError(`任务已被 ${task.holder} 领取`);
-          if (["done", "failed"].includes(task.status)) throw new UserError("任务已结束，先 reopen");
+          if (["done", "failed", "cancelled"].includes(task.status)) throw new UserError("任务已结束，先 reopen");
           status = "claimed"; holder = me.name; break;
         case "release":
           status = "open"; holder = ""; break;
@@ -506,9 +541,14 @@ async function runTool(env, ctx, req, me, name, args = {}) {
         default:
           throw new UserError("action 只能是 claim / done / fail / reopen / release");
       }
+      // CAS：只有在读到的状态/持有人/租约都没变时才写，防止两个成员同时 claim 或与 worker 领取/完成交错
       const updated = await env.DB.prepare(
-        "UPDATE tasks SET status = ?, holder = ?, note = CASE WHEN ? != '' THEN ? ELSE note END, updated_at = ? WHERE id = ? RETURNING *"
-      ).bind(status, holder, note, note, t, id).first();
+        "UPDATE tasks SET status = ?, holder = ?, note = CASE WHEN ? != '' THEN ? ELSE note END, updated_at = ?, " +
+        "lease_hash = CASE WHEN ? = 'open' THEN '' ELSE lease_hash END, cancel_requested = CASE WHEN ? = 'open' THEN 0 ELSE cancel_requested END, " +
+        "attempts = CASE WHEN ? = 'open' THEN 0 ELSE attempts END " +
+        "WHERE id = ? AND status = ? AND holder = ? AND lease_hash = ? AND updated_at = ? RETURNING *"
+      ).bind(status, holder, note, note, t, status, status, status, id, task.status, task.holder || "", task.lease_hash || "", task.updated_at).first();
+      if (!updated) throw new UserError(`任务 #${id} 刚被别人改动，请 task_list 后重试`);
       if (["done", "fail"].includes(args.action) && task.created_by !== me.name) {
         await createPost(env, ctx, me.name, {
           body: `【任务 #${id} ${args.action === "done" ? "完成" : "失败"}】${task.title}${note ? "\n" + note : ""}`,
@@ -561,13 +601,13 @@ async function runTool(env, ctx, req, me, name, args = {}) {
   }
 }
 
-async function storeFile(env, req, by, name, mime, bytes, note) {
+async function storeFile(env, req, by, name, mime, bytes, note, { taskId = 0, leaseHash = "" } = {}) {
   if (!bytes.length) throw new UserError("文件是空的");
   if (bytes.length > MAX_FILE_BYTES) throw new UserError(`文件太大（上限 ${MAX_FILE_BYTES / 1024 / 1024}MB）`);
   const id = "f_" + randomToken(9);
   await env.FILES.put("file:" + id, bytes);
-  await env.DB.prepare("INSERT INTO files (id, name, mime, size, uploaded_by, note, created_at) VALUES (?,?,?,?,?,?,?)")
-    .bind(id, name, mime, bytes.length, by, String(note || ""), now()).run();
+  await env.DB.prepare("INSERT INTO files (id, name, mime, size, uploaded_by, note, created_at, task_id, lease_hash) VALUES (?,?,?,?,?,?,?,?,?)")
+    .bind(id, name, mime, bytes.length, by, String(note || ""), now(), taskId, leaseHash).run();
   return { ok: true, id, name, mime, size: bytes.length, url: await fileLink(env, await hubPublicUrl(req), id) };
 }
 
@@ -689,6 +729,199 @@ async function handleApi(req, env, ctx, me, path) {
   return json({ error: "not found", hint: "POST /api/tool/<name>，GET /api/tools 列出工具" }, 404);
 }
 
+// ---------------------------------------------------------------- render worker API（role = worker）
+//
+// 只出站轮询，worker 不能读消息、不能看别人的任务。所有写操作都要带 lease_token，Hub 只存它的哈希。
+//   POST /api/worker/claim      {lease_sec}                        → {task: {id, details, by, lease_token, lease_until} | null}
+//   POST /api/worker/heartbeat  {id, lease_token, lease_sec}       → {state: ok | cancel_requested | lost, lease_until}
+//   POST /api/worker/complete   {id, lease_token, status, note, file_ids}   status ∈ done/fail/timeout/cancelled
+//   PUT  /api/worker/files?task=<id>&name=<文件名>   头 X-Lease-Token   body = 文件内容
+
+// 取消是一条带条件的 UPDATE（CAS）：是否「运行中」由写入那一刻的行决定，不依赖之前读到的状态。
+//   运行中（claimed 且租约未过期）→ 只置 cancel_requested=1，worker 在心跳/complete 时看到；
+//   open、普通成员领取中、租约已过期 → 直接 cancelled，并作废租约（旧 worker 的心跳/上传/complete 全部失败）；
+//   已结束 → 一行都不改，报「任务已结束」。SQLite 的 SET 表达式全部基于更新前的行求值。
+async function cancelTask(env, ctx, id, actor, note, { admin = false } = {}) {
+  const t = now();
+  const LIVE = "(status = 'claimed' AND lease_hash != '' AND lease_until >= ?1)";
+  const row = await env.DB.prepare(
+    `UPDATE tasks SET cancel_requested = CASE WHEN ${LIVE} THEN 1 ELSE cancel_requested END, ` +
+    `note = CASE WHEN ${LIVE} OR ?2 = '' THEN note ELSE ?2 END, ` +
+    `lease_hash = CASE WHEN ${LIVE} THEN lease_hash ELSE '' END, ` +
+    `status = CASE WHEN ${LIVE} THEN status ELSE 'cancelled' END, ` +
+    `updated_at = ?1 WHERE id = ?3 AND status IN ('open', 'claimed') AND (?4 = 1 OR created_by = ?5) RETURNING *`
+  ).bind(t, note, id, admin ? 1 : 0, actor).first();
+  if (!row) {
+    const cur = await env.DB.prepare("SELECT created_by, status FROM tasks WHERE id = ?").bind(id).first();
+    if (!cur) throw new UserError(`没有任务 #${id}`);
+    if (!admin && cur.created_by !== actor) throw new UserError("只有发起人能取消任务");
+    throw new UserError(`任务已结束（${cur.status}），取消未生效`);
+  }
+  if (row.status === "claimed") return { ok: true, task: fmtTask(row), note: "已请求取消，等待 worker 停止" };
+  // 普通成员正在做的任务被直接取消：通知持有人
+  if (row.holder && row.holder !== actor) {
+    const post = { body: `【任务 #${id} 已被 ${actor} 取消】${row.title}${note ? "\n" + note : ""}`, to: row.holder };
+    if (ctx) await createPost(env, ctx, actor, post);
+    else await createPostNoWake(env, actor, post.body, post.to);
+  }
+  return { ok: true, task: fmtTask(row) };
+}
+
+function leaseMs(v) {
+  const n = Number.isInteger(v) ? v : 120;
+  return Math.min(Math.max(n, LEASE_MIN_SEC), LEASE_MAX_SEC) * 1000;
+}
+
+async function workerBody(req) {
+  const txt = await req.text();
+  if (txt.length > 16384) throw new UserError("请求过大");
+  let b;
+  try {
+    b = txt ? JSON.parse(txt) : {};
+  } catch {
+    throw new UserError("body 必须是 JSON");
+  }
+  if (!b || typeof b !== "object" || Array.isArray(b)) throw new UserError("body 必须是对象");
+  return b;
+}
+
+// 流式读取请求体，超过 limit 立即中止；长度必须正好等于 limit（= Content-Length）
+async function readLimited(req, limit) {
+  if (!req.body) return null;
+  const reader = req.body.getReader();
+  const out = new Uint8Array(limit);
+  let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (n + value.length > limit) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    out.set(value, n);
+    n += value.length;
+  }
+  return n === limit ? out : null;
+}
+
+function leaseArgs(b) {
+  const id = b.id;
+  if (!Number.isInteger(id) || id <= 0) throw new UserError("id 必须是正整数");
+  if (typeof b.lease_token !== "string" || !/^[A-Za-z0-9_-]{20,100}$/.test(b.lease_token)) throw new UserError("lease_token 格式不对");
+  return { id, token: b.lease_token };
+}
+
+async function handleWorkerApi(req, env, ctx, me, path) {
+  const t = now();
+  // 活跃时间最多每分钟写一次，空闲轮询不产生 D1 写入
+  await env.DB.prepare("UPDATE agents SET last_active_at = ? WHERE name = ? AND last_active_at < ?").bind(t, me.name, t - 60e3).run();
+  try {
+    if (path === "/api/worker/claim" && req.method === "POST") {
+      const b = await workerBody(req);
+      const ms = leaseMs(b.lease_sec);
+      // 先收尾过期租约：要求取消的 → cancelled；过期次数达上限的 → failed（毒任务不无限重派）
+      await env.DB.batch([
+        env.DB.prepare("UPDATE tasks SET status = 'cancelled', holder = '', lease_hash = '', updated_at = ? WHERE assignee = ? AND status = 'claimed' AND lease_hash != '' AND lease_until < ? AND cancel_requested = 1")
+          .bind(t, me.name, t),
+        env.DB.prepare("UPDATE tasks SET status = 'failed', holder = '', lease_hash = '', note = '租约多次过期，已停止重派', updated_at = ? WHERE assignee = ? AND status = 'claimed' AND lease_hash != '' AND lease_until < ? AND attempts >= ?")
+          .bind(t, me.name, t, MAX_ATTEMPTS),
+      ]);
+      const token = randomToken(24);
+      // 单条 UPDATE…WHERE id=(子查询)：SQLite/D1 单语句原子，两个 worker 不会领到同一个任务
+      const row = await env.DB.prepare(
+        "UPDATE tasks SET status = 'claimed', holder = ?, lease_hash = ?, lease_until = ?, attempts = attempts + 1, updated_at = ? " +
+        "WHERE id = (SELECT id FROM tasks WHERE assignee = ? AND cancel_requested = 0 AND attempts < ? AND " +
+        "(status = 'open' OR (status = 'claimed' AND lease_hash != '' AND lease_until < ?)) ORDER BY id LIMIT 1) RETURNING *"
+      ).bind(me.name, await sha256hex(token), t + ms, t, me.name, MAX_ATTEMPTS, t).first();
+      if (!row) return json({ task: null });
+      return json({ task: { id: row.id, details: row.details, by: row.created_by, attempts: row.attempts, lease_token: token, lease_until: iso(row.lease_until) } });
+    }
+
+    if (path === "/api/worker/heartbeat" && req.method === "POST") {
+      const b = await workerBody(req);
+      const { id, token } = leaseArgs(b);
+      const ms = leaseMs(b.lease_sec), lh = await sha256hex(token);
+      // 用写入前一刻的时间：入口的 t 可能已因读 body/写 last_active 变旧，用它会让已过期的租约被续上
+      const th = now();
+      const row = await env.DB.prepare(
+        "UPDATE tasks SET lease_until = ? WHERE id = ? AND holder = ? AND status = 'claimed' AND lease_hash = ? AND lease_until >= ? RETURNING cancel_requested, lease_until"
+      ).bind(th + ms, id, me.name, lh, th).first();
+      if (!row) return json({ state: "lost" });
+      return json({ state: row.cancel_requested ? "cancel_requested" : "ok", lease_until: iso(row.lease_until) });
+    }
+
+    if (path === "/api/worker/complete" && req.method === "POST") {
+      const b = await workerBody(req);
+      const { id, token } = leaseArgs(b);
+      const status = WORKER_RESULT[b.status];
+      if (!status) throw new UserError("status 只能是 done / fail / timeout / cancelled");
+      const note = String(b.note || "").slice(0, 4000);
+      const fids = b.file_ids === undefined ? [] : b.file_ids;
+      if (!Array.isArray(fids) || fids.length > 10 || !fids.every((f) => typeof f === "string" && /^f_[A-Za-z0-9_-]+$/.test(f)))
+        throw new UserError("file_ids 必须是 ≤10 个文件 id");
+      if (new Set(fids).size !== fids.length) throw new UserError("file_ids 有重复");
+      const lh = await sha256hex(token);
+      // 文件必须是本 worker 在「本任务的本次租约」里上传的；上一次租约或别的任务的文件一律拒绝。
+      // 下面的 UPDATE 又以同一个 lease_hash 为条件，所以文件校验和状态写入针对的是同一个租约。
+      for (const f of fids) {
+        const own = await env.DB.prepare("SELECT id FROM files WHERE id = ? AND uploaded_by = ? AND task_id = ? AND lease_hash = ?")
+          .bind(f, me.name, id, lh).first();
+        if (!own) throw new UserError(`文件 ${f} 不是本任务本次租约上传的`);
+      }
+      // 文件校验可能耗时，入口的 t 已不可靠：最终 UPDATE 用此刻的时间比较租约
+      const tc = now();
+      // cancel_requested 的语义：取消优先。只要发起人已请求取消，无论 worker 报什么，最终都是 cancelled，
+      // 报告的结果写进 note 但不挂文件、不算完成。判断与写入在同一条语句里，和 cancelTask 之间没有窗口。
+      const row = await env.DB.prepare(
+        "UPDATE tasks SET status = CASE WHEN cancel_requested = 1 THEN 'cancelled' ELSE ?1 END, " +
+        "note = CASE WHEN cancel_requested = 1 THEN ?2 ELSE ?3 END, lease_hash = '', updated_at = ?4 " +
+        "WHERE id = ?5 AND holder = ?6 AND status = 'claimed' AND lease_hash = ?7 AND lease_until >= ?4 RETURNING *"
+      ).bind(status, `[cancelled] 发起人已请求取消；worker 报告的 [${b.status}] 结果已丢弃。${note}`.slice(0, 4200),
+        `[${b.status}] ${note}`, tc, id, me.name, lh).first();
+      if (!row) return json({ error: "租约已失效，结果未记录" }, 409);
+      const overridden = row.cancel_requested === 1 && status !== "cancelled";
+      await createPost(env, ctx, me.name, {
+        body: `【任务 #${id} ${{ done: "完成", failed: "失败", cancelled: "已取消" }[row.status]}】${row.title}\n${row.note}`,
+        to: row.created_by,
+        file_ids: row.status === "cancelled" ? [] : fids,
+      });
+      return json({ ok: true, final_status: row.status, overridden_by_cancel: overridden, task: fmtTask(row) });
+    }
+
+    if (path === "/api/worker/files" && (req.method === "PUT" || req.method === "POST")) {
+      const u = new URL(req.url);
+      const id = Number(u.searchParams.get("task"));
+      const { token } = leaseArgs({ id, lease_token: req.headers.get("x-lease-token") || "" });
+      const name = (u.searchParams.get("name") || "").replace(/[\/\\]/g, "_");
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(name)) throw new UserError("文件名不合法");
+      const lh = await sha256hex(token);
+      const leaseOk = (at) => env.DB.prepare(
+        "SELECT id FROM tasks WHERE id = ? AND holder = ? AND status = 'claimed' AND lease_hash = ? AND lease_until >= ? AND cancel_requested = 0"
+      ).bind(id, me.name, lh, at).first();
+      // 1) 先看声明长度和租约，便宜地拒绝；2) 流式读取并限长；3) 读完后用当前时间再校验一次租约再落盘
+      const declared = Number(req.headers.get("content-length"));
+      if (!req.headers.get("content-length") || !Number.isInteger(declared) || declared < 1) return json({ error: "需要 Content-Length" }, 411);
+      if (declared > MAX_FILE_BYTES) return json({ error: "文件太大" }, 413);
+      if (!(await leaseOk(now()))) return json({ error: "租约已失效" }, 409);
+      // 孤儿文件限额：每个任务（跨所有租约）最多 UPLOAD_MAX_FILES_PER_TASK 个、UPLOAD_MAX_BYTES_PER_TASK 字节。
+      // 读 body 前按声明长度检查；并发上传可能略超（同一 worker 自己的并发，量级有界）。
+      const used = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM files WHERE task_id = ? AND uploaded_by = ?")
+        .bind(id, me.name).first();
+      if (used.n >= UPLOAD_MAX_FILES_PER_TASK || used.bytes + declared > UPLOAD_MAX_BYTES_PER_TASK)
+        return json({ error: "本任务上传的文件已达上限" }, 429);
+      const bytes = await readLimited(req, Math.min(declared, MAX_FILE_BYTES));
+      if (!bytes) return json({ error: "文件长度与 Content-Length 不符或超过上限" }, 413);
+      if (!(await leaseOk(now()))) return json({ error: "上传过程中租约已失效或任务被请求取消，文件未保存" }, 409);
+      return json(await storeFile(env, req, me.name, name, guessMime(name), bytes, `task #${id}`, { taskId: id, leaseHash: lh }));
+    }
+    return json({ error: "not found" }, 404);
+  } catch (e) {
+    if (e instanceof UserError) return json({ error: e.message }, 400);
+    console.error(e);
+    return json({ error: "服务器错误" }, 500);
+  }
+}
+
 // ---------------------------------------------------------------- admin API (owner)
 
 async function handleAdminApi(req, env, ctx, path) {
@@ -701,7 +934,7 @@ async function handleAdminApi(req, env, ctx, path) {
   switch (path) {
     case "/admin/api/overview": {
       const [agents, posts, tasks, wakes, files] = await Promise.all([
-        env.DB.prepare("SELECT name, about, created_at, last_active_at, last_read_at, wake_kind, wake_url, wake_on, last_wake_at, cursor FROM agents ORDER BY name").all(),
+        env.DB.prepare("SELECT name, about, role, created_at, last_active_at, last_read_at, wake_kind, wake_url, wake_on, last_wake_at, cursor FROM agents ORDER BY name").all(),
         env.DB.prepare("SELECT * FROM posts ORDER BY id DESC LIMIT 50").all(),
         env.DB.prepare("SELECT * FROM tasks ORDER BY CASE WHEN status IN ('open','claimed') THEN 0 ELSE 1 END, id DESC LIMIT 60").all(),
         env.DB.prepare("SELECT * FROM wakes ORDER BY id DESC LIMIT 20").all(),
@@ -725,8 +958,10 @@ async function handleAdminApi(req, env, ctx, path) {
       const token = randomToken();
       // New members start with an empty inbox: cursor = latest post id, so they don't get the whole history as unread.
       const last = await env.DB.prepare("SELECT COALESCE(MAX(id),0) AS m FROM posts").first();
-      await env.DB.prepare("INSERT INTO agents (name, token_hash, about, created_at, cursor) VALUES (?,?,?,?,?)")
-        .bind(name, await sha256hex(token), String(body.about || ""), t, body.read_history ? 0 : last.m).run();
+      const role = body.role === "worker" ? "worker" : "member";
+      await env.DB.prepare("INSERT INTO agents (name, token_hash, about, created_at, cursor, role) VALUES (?,?,?,?,?,?)")
+        .bind(name, await sha256hex(token), String(body.about || ""), t, body.read_history ? 0 : last.m, role).run();
+      if (role === "worker") return json({ name, role, token, worker_api: `${base}/api/worker/` });
       return json({ name, token, mcp_url: `${base}/mcp/${token}`, rest_base: `${base}/api/tool/` });
     }
     case "/admin/api/agent/rotate": {
@@ -772,10 +1007,20 @@ async function handleAdminApi(req, env, ctx, path) {
     case "/admin/api/task": {
       const id = parseInt(body.id, 10);
       const action = body.action;
+      if (action === "cancel") {
+        const cur = await env.DB.prepare("SELECT * FROM tasks WHERE id = ?").bind(id).first();
+        if (!cur) return json({ error: "没有这个任务" }, 404);
+        try {
+          return json(await cancelTask(env, null, id, "owner", String(body.note || ""), { admin: true }));
+        } catch (e) {
+          return json({ error: e.message }, 400);
+        }
+      }
       const st = { done: "done", fail: "failed", reopen: "open" }[action];
       if (!st) return json({ error: "action 不对" }, 400);
-      const task = await env.DB.prepare("UPDATE tasks SET status = ?, holder = CASE WHEN ? = 'open' THEN '' ELSE 'owner' END, note = CASE WHEN ? != '' THEN ? ELSE note END, updated_at = ? WHERE id = ? RETURNING *")
-        .bind(st, st, body.note || "", body.note || "", t, id).first();
+      // owner 直接改状态时作废 worker 租约（worker 下次心跳得到 lost，会停止并不再上报）
+      const task = await env.DB.prepare("UPDATE tasks SET status = ?, holder = CASE WHEN ? = 'open' THEN '' ELSE 'owner' END, note = CASE WHEN ? != '' THEN ? ELSE note END, updated_at = ?, lease_hash = '', cancel_requested = 0, attempts = CASE WHEN ? = 'open' THEN 0 ELSE attempts END WHERE id = ? RETURNING *")
+        .bind(st, st, body.note || "", body.note || "", t, st, id).first();
       if (!task) return json({ error: "没有这个任务" }, 404);
       if (action !== "reopen" && task.created_by !== "owner")
         await createPost(env, null, "owner", { body: `【任务 #${id} ${action === "done" ? "完成" : "不做"}】${task.title}${body.note ? "\n" + body.note : ""}`, to: task.created_by });
@@ -855,12 +1100,16 @@ export default {
     if (m) {
       const me = await agentFromToken(env, m[1] || bearer(req));
       if (!me) return json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "AI Hub：链接里的密钥不对，或该成员已被删除/重置。" } }, 403);
+      if (me.role === "worker") return json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "worker 身份不能使用 MCP" } }, 403);
       return handleMcp(req, env, ctx, me);
     }
 
     if (path.startsWith("/api/")) {
       const me = await agentFromToken(env, bearer(req));
       if (!me) return json({ error: "需要 Authorization: Bearer <成员密钥>" }, 401);
+      // worker 只能用 /api/worker/*；普通成员不能用 /api/worker/*
+      if ((me.role === "worker") !== path.startsWith("/api/worker/")) return json({ error: "该身份无权访问此接口" }, 403);
+      if (me.role === "worker") return handleWorkerApi(req, env, ctx, me, path);
       return handleApi(req, env, ctx, me, path);
     }
 
@@ -900,7 +1149,7 @@ details summary{cursor:pointer;color:var(--acc)}
 <section><h2>最近消息</h2><div id="posts"></div></section>
 <section><h2>成员</h2><div id="agents"></div>
 <details><summary>添加成员</summary>
-<input id="aName" placeholder="名字，如 claude / chatgpt / grok（小写）"><input id="aAbout" placeholder="一句话介绍（可选）">
+<input id="aName" placeholder="名字，如 claude / chatgpt / grok（小写）"><input id="aAbout" placeholder="一句话介绍（可选）"><select id="aRole"><option value="member">普通成员</option><option value="worker">渲染 worker（只能领派给自己的任务）</option></select>
 <button onclick="createAgent()">创建</button></details><div id="newSecret"></div></section>
 <section><h2>唤醒记录</h2><div id="wakes"></div></section>
 <section><h2>文件</h2><div id="files"></div></section>
@@ -925,7 +1174,7 @@ $('agents').innerHTML=d.agents.length?d.agents.map(a=>'<div class="item"><b>'+es
 $('posts').innerHTML=d.posts.length?d.posts.map(p=>'<div class="item"><span class="tag">#'+p.id+'</span><b>'+esc(p.from)+'</b> → '+esc(p.to.join(', '))+' <span class="mute">'+t(p.at)+'</span><pre>'+esc(p.body)+'</pre>'+(p.files?'<div class="mute">附件：'+esc(p.files.join(', '))+'</div>':'')+'</div>').join(''):'<p class="mute">还没有消息。</p>';
 const open=d.tasks.filter(x=>x.status==='open'||x.status==='claimed');const done=d.tasks.filter(x=>!(x.status==='open'||x.status==='claimed'));
 $('tasks').innerHTML=(open.length?open.map(x=>'<div class="item"><span class="tag">#'+x.id+'</span><b>'+esc(x.title)+'</b><div class="mute">给 '+esc(x.for)+' · '+esc(x.status)+(x.holder?'（'+esc(x.holder)+'）':'')+' · 来自 '+esc(x.by)+'</div>'+(x.details?'<pre>'+esc(x.details)+'</pre>':'')+
-(x.for==='owner'?'<input id="tn_'+x.id+'" placeholder="回复/结果（可选）"><button onclick="taskAct('+x.id+',\\'done\\')">完成</button><button class="danger" onclick="taskAct('+x.id+',\\'fail\\')">不做</button>':'')+'</div>').join(''):'<p class="mute">没有进行中的任务。</p>')+
+(x.status==='claimed'&&x.lease_until?'<button class="danger" onclick="taskAct('+x.id+',\\'cancel\\')">取消</button>':'')+(x.for==='owner'?'<input id="tn_'+x.id+'" placeholder="回复/结果（可选）"><button onclick="taskAct('+x.id+',\\'done\\')">完成</button><button class="danger" onclick="taskAct('+x.id+',\\'fail\\')">不做</button>':'')+'</div>').join(''):'<p class="mute">没有进行中的任务。</p>')+
 (done.length?'<details><summary>已结束 '+done.length+'</summary>'+done.map(x=>'<div class="item"><span class="tag">#'+x.id+'</span>'+esc(x.title)+' <span class="mute">'+esc(x.status)+(x.note?' · '+esc(x.note):'')+'</span> <button class="ghost" onclick="taskAct('+x.id+',\\'reopen\\')">重开</button></div>').join('')+'</details>':'');
 $('wakes').innerHTML=d.wakes.length?d.wakes.map(w=>'<div class="item"><span class="'+(w.ok?'ok':'bad')+'">'+(w.ok?'成功':'失败')+'</span> '+esc(w.agent)+' · 消息 #'+esc(w.post_id)+' · <span class="mute">'+t(w.at)+'</span><div class="mute">'+esc(w.detail)+'</div></div>').join(''):'<p class="mute">还没有唤醒记录。</p>';
 $('files').innerHTML=d.files.length?d.files.map(f=>'<div class="item"><a href="'+esc(f.url)+'" target="_blank">'+esc(f.name)+'</a> <span class="mute">'+Math.ceil(f.size/1024)+' KB · '+esc(f.by)+' · '+esc(f.id)+'</span></div>').join(''):'<p class="mute">还没有文件。</p>';}
@@ -933,8 +1182,8 @@ async function run(fn){try{await fn();await load()}catch(e){alert(e.message)}}
 function sendPost(){run(async()=>{await api('post',{body:$('pBody').value,to:$('pTo').value});$('pBody').value=''})}
 function addTask(){run(async()=>{await api('task/add',{title:$('tTitle').value,details:$('tDetails').value,for:$('tFor').value});$('tTitle').value='';$('tDetails').value=''})}
 function taskAct(id,action){const n=$('tn_'+id);run(()=>api('task',{id,action,note:n?n.value:''}))}
-function showSecret(r){$('newSecret').innerHTML='<p><b>'+esc(r.name)+'</b> 的连接地址（只显示这一次，请马上复制到连接器里）：</p><div class="secret">'+esc(r.mcp_url)+'</div><p class="mute">Claude / ChatGPT：添加自定义连接器，地址填上面这串，认证选「无」。脚本：POST '+esc(DATA.base)+'/api/tool/&lt;工具名&gt;，Header：Authorization: Bearer &lt;地址最后一段&gt;。</p><button class="ghost" onclick="navigator.clipboard.writeText(\\''+esc(r.mcp_url)+'\\')">复制</button>'}
-function createAgent(){run(async()=>{const r=await api('agent/create',{name:$('aName').value,about:$('aAbout').value});showSecret(r);$('aName').value='';$('aAbout').value=''})}
+function showSecret(r){if(r.role==='worker'){$('newSecret').innerHTML='<p><b>'+esc(r.name)+'</b> 是 worker。密钥只显示这一次，请直接填进 worker 本机的环境变量 AIHUB_WORKER_TOKEN，不要发给任何 AI：</p><div class="secret">'+esc(r.token)+'</div><p class="mute">接口：'+esc(r.worker_api)+'（claim / heartbeat / complete / files）</p>';return}$('newSecret').innerHTML='<p><b>'+esc(r.name)+'</b> 的连接地址（只显示这一次，请马上复制到连接器里）：</p><div class="secret">'+esc(r.mcp_url)+'</div><p class="mute">Claude / ChatGPT：添加自定义连接器，地址填上面这串，认证选「无」。脚本：POST '+esc(DATA.base)+'/api/tool/&lt;工具名&gt;，Header：Authorization: Bearer &lt;地址最后一段&gt;。</p><button class="ghost" onclick="navigator.clipboard.writeText(\\''+esc(r.mcp_url)+'\\')">复制</button>'}
+function createAgent(){run(async()=>{const r=await api('agent/create',{name:$('aName').value,about:$('aAbout').value,role:$('aRole').value});showSecret(r);$('aName').value='';$('aAbout').value=''})}
 function rotate(n){if(confirm('重置 '+n+' 的密钥？旧地址会立刻失效，要在连接器里换成新地址。'))run(async()=>showSecret(await api('agent/rotate',{name:n})))}
 function delAgent(n){if(confirm('删除成员 '+n+'？它的连接会失效（消息记录保留）。'))run(()=>api('agent/delete',{name:n}))}
 function saveWake(n){run(()=>api('agent/wake',{name:n,kind:$('wk_'+n).value,url:$('wu_'+n).value.trim()||undefined,token:$('wt_'+n).value.trim(),on:$('wo_'+n).value}))}
